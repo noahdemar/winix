@@ -56,7 +56,13 @@ install_one() {
 	echo "Setting up $pkg ($ver) ..."
 }
 
-remove_files() { tail -n +2 "$DB/$1" | while read -r f; do rm -f "/${f#./}"; done; }
+remove_files() {
+	tail -n +2 "$DB/$1" | while read -r f; do rm -f "/${f#./}"; done
+	# A package may replace one of BusyBox's commands (bash does): that one is back then.
+	for f in $(sed -n 's#^\(\./\)*bin/##p' "$DB/$1"); do
+		if busybox --list | grep -qxF "$f"; then ln -s busybox "/bin/$f"; fi
+	done
+}
 
 install() {
 	[ $# -gt 0 ] || die "No packages given"

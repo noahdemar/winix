@@ -76,7 +76,29 @@ with open(sys.argv[1], "ab") as f:
     f.write(b"\x00" + leb(len(body)) + body)
 PY
 }
-export -f fetch cc_compile cc_link cc_link_so set_stack_size
+# make_forkable FILE: let a linked program call fork(). Wasm code cannot copy its own call stack, so Binaryen's Asyncify
+# rewrites every function that may be on the stack at a fork() to save its locals to memory, and to resume from there
+# (see __winix_fork in patches/runtime/0009). Programs get somewhat larger and slower by it, so only those that fork
+# should be. Drops names and custom sections: call set_stack_size after it.
+BINARYEN_VERSION=134.a
+case "$(uname -m)" in
+  aarch64|arm64) BINARYEN_ARCH=aarch64 BINARYEN_SHA256=9dee1c7735f4aaff2a18bd62b6087147f49dff66e709de436ffa7560a208c4df ;;
+  *) BINARYEN_ARCH=x86_64 BINARYEN_SHA256=1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd ;;
+esac
+BINARYEN="$BUILD_ROOT/binaryen-$BINARYEN_VERSION"
+make_forkable() {
+  if [ ! -x "$BINARYEN/bin/wasm-opt" ]; then
+    local tar="binaryen-version_$BINARYEN_VERSION-$BINARYEN_ARCH-linux.tar.gz"
+    NAME=binaryen fetch "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN_VERSION/$tar" \
+      "$BINARYEN_SHA256" "$WORK/binaryen.tar.gz"
+    rm -rf "$BINARYEN" && mkdir -p "$BINARYEN" && tar xzf "$WORK/binaryen.tar.gz" -C "$BINARYEN" --strip-components=1
+  fi
+  "$BINARYEN/bin/wasm-opt" "$1" -o "$1.forkable" --enable-threads --enable-bulk-memory --enable-exception-handling \
+    --enable-mutable-globals --enable-sign-ext --enable-nontrapping-float-to-int \
+    --asyncify --pass-arg=asyncify-imports@env.__winix_fork -O2 && mv "$1.forkable" "$1" && chmod 755 "$1"
+}
+export -f fetch cc_compile cc_link cc_link_so set_stack_size make_forkable
+export BINARYEN BINARYEN_VERSION BINARYEN_ARCH BINARYEN_SHA256 WORK
 export CC LW_VARIANT DL SJLJ LIBDL WHOLE_LIBC_FLAGS SO_MAX_MEMORY BUILTINS
 
 # Plain `cc` and `c++` on PATH for configure/make/meson builds. Each compiles; or links a guest program (the sjlj

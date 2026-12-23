@@ -38,3 +38,17 @@ Everything needed is the `linux()` return value + the `console_write` callback, 
 4. Cleaner alternatives for later: a custom `/init` that reads commands from a dedicated hvc/virtio channel, or an extra host callback pair (like `wasm_driver_hvc_put/get`) added to `host_callbacks` + kernel driver for a structured exec channel with separate stdout/stderr/exit status.
 5. Files in/out: only via the initramfs (build time) or by echoing/`base64`-ing through the console until a better channel exists.
 6. Caveats: `stop_secondary` for CPU 0 calls `confirm()` (browser-only, will throw in Node); `worker.onerror` rethrows on the main thread; input is only consumed when the kernel polls `hvc_get`, so very large pastes are slow.
+
+## fork()
+Three parts work together; each file's comments have the details.
+1. **Program** (`patches/musl/0004`, built with Binaryen's Asyncify by `make_forkable`): `_Fork()` blocks all signals, maps a 512 KB buffer and calls the host's `__winix_fork(buffer)`.
+2. **Host** (`patches/runtime/0009`, `linux-worker.js`): `__winix_fork` starts an unwind, so every function on the stack saves its locals to the buffer and returns, down to `run_user_entry()`. That writes a marker (`"fork"`, buffer address) just below the stack pointer and makes the syscall `clone(SIGCHLD)`. The parent rewinds with the result. The child is a new Worker with a new instance of the program over the same memory; it finds the marker where its clone callback would be called, and rewinds with 0. JS frames cannot be unwound, hence `EAGAIN` in signal handlers and constructors (`user_nesting`).
+3. **Kernel** (`patches/kernel/0010`, `mm/nommu_fork.c`): `dup_mmap()` gives the child the same mappings. Regions that can be written privately get a *share* with one *map* per process. One map is live, and the others have a shadow copy in 64 KB chunks. `finish_arch_post_lock_switch()` (now in `asm/switch_to.h`: the scheduler never saw the one in `asm/entry.h`) exchanges them after a task switch, before the task touches its memory.
+
+What follows from taking turns:
+- A user task normally has a virtual CPU of its own, and those run in parallel. A `fork()` child joins its parent's (`arch/wasm/kernel/process.c`) and `exec()` moves it to a free one. Nothing preempts Wasm code, so on a shared CPU the timer tick and wakeups are polled for at every syscall exit.
+- Only code running as a process may touch its memory directly. The kernel uses `nommu_fork_access()` for another process's (`/proc/PID/cmdline`, ptrace).
+- Futexes were keyed by address alone. A process that has forked adds its mm for private memory, but not for shared memory (`nommu_futex_mm()`).
+- `MAP_SHARED | MAP_ANONYMOUS` used to be private, "because there is no fork()"; its region is now marked `VM_SHARED`.
+- A region that is still shared cannot be split, so a partial `munmap()` of one keeps the memory until the rest is unmapped.
+- vfork()/`clone(CLONE_VM)` children, threads and programs that never fork take none of these paths.

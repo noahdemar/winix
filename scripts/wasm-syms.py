@@ -13,7 +13,7 @@ Usage: wasm-syms.py imports|exports FILE          (functions, GOT entries and da
 import sys
 
 # What linux-worker.js gives every program ("env"), apart from memory, table and globals.
-RUNTIME = ("__wasm_syscall_", "__wasm_abort", "__winix_dl_", "winix_jit_")
+RUNTIME = ("__wasm_syscall_", "__wasm_abort", "__winix_dl_", "__winix_fork", "winix_jit_")
 
 
 def sections(data):
