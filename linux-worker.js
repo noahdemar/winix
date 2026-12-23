@@ -49,6 +49,27 @@
   /// Flag that a clone callback should be called instead of _start().
   let should_call_clone_callback = false;
 
+  /// fork(). A program that calls it is built with Binaryen's Asyncify (scripts/build-packages.sh, make_forkable), so
+  /// that its call stack can be written to its memory ("unwound") and rebuilt from there ("rewound"):
+  /// 1. The libc's fork() calls __winix_fork(buffer), which has the program unwind into the buffer. The function that
+  ///    was called to run the program then returns to run_user_entry(): all state of the program is in its memory.
+  /// 2. The kernel clones the task, and its memory (mm/nommu_fork.c).
+  /// 3. Parent and child, the latter in a new Worker and instance, each rewind from their own copy of the buffer, back
+  ///    into __winix_fork(), which this time returns: the child's PID or an error in the parent, 0 in the child.
+  /// The child finds the buffer through a marker the parent left just below its stack pointer.
+  const FORK_MARKER = 0x6b726f66;  // "fork"
+  const SYS_CLONE = 220;
+  const SIGCHLD = 17;
+  const EAGAIN = 11;
+  const ENOSYS = 38;
+  /// Address of the buffer while unwinding for a fork(), or 0.
+  let fork_buffer = 0;
+  /// What __winix_fork() returns once rewound.
+  let fork_result = 0;
+  /// How many calls from the host into the program are on the stack below its main one (signal handlers, and
+  /// constructors). The host's own frames cannot be unwound, so fork() fails there.
+  let user_nesting = 1;
+
   /// A messenger to synchronize with the main thread, as well as communicate how many bytes were read on the console.
   let console_read_messenger = new Int32Array(new SharedArrayBuffer(4));
   let winix_read_messenger = new Int32Array(new SharedArrayBuffer(4));
@@ -83,9 +104,13 @@
     Atomics.notify(locks._memory, locks[lock], count || 1);
   };
 
+  /// Waits here check the value again when woken. Whoever answers stores a value, then notifies, and the waiter may see
+  /// the value before that: it goes on, and the late notification then wakes its next wait, which has no answer yet.
+  /// (A guest read saw this as the end of the file, and two tasks could have run on one CPU at once.)
   const lock_wait = (lock) => {
-    Atomics.wait(locks._memory, locks[lock], 0);
-    Atomics.store(locks._memory, locks[lock], 0);
+    while (Atomics.exchange(locks._memory, locks[lock], 0) === 0) {
+      Atomics.wait(locks._memory, locks[lock], 0);
+    }
   };
 
   const serialize_me = () => {
@@ -187,6 +212,8 @@
       // kernel exits back to userland, which will termintate the user executable with a Trap.
       user_executable_instance = null;
       user_executable_imports = null;
+      fork_buffer = 0;
+      user_nesting = 1;
 
       user_dylink = null;
       if (!loading_clone) {
@@ -216,6 +243,7 @@
                 user_executable_instance.exports.__set_tls_base(vmlinux_instance.exports.get_user_tls_base());
               }
 
+              ++user_nesting;
               user_executable_instance.exports.__libc_handle_signal();
               throw new Error("Wasm function __libc_handle_signal() returned (it should never return)!");
             } else {
@@ -223,6 +251,7 @@
             }
           } catch (error) {
             if (error instanceof Trap && error.kind == "signal_return") {
+              --user_nesting;
               // ...restore signal frame.
               user_executable_imports.env.__stack_pointer.value = vmlinux_instance.exports.get_user_stack_pointer();
               // __set_tls_base comes from libc's clone.S, so programs that never call clone() lack it; they are
@@ -301,7 +330,9 @@
       }
       Atomics.store(winix_read_messenger, 0, -2);
       port.postMessage({ method: "winix_get", id: id, buffer: buffer, count: count, messenger: winix_read_messenger });
-      Atomics.wait(winix_read_messenger, 0, -2);
+      while (Atomics.load(winix_read_messenger, 0) === -2) {
+        Atomics.wait(winix_read_messenger, 0, -2);
+      }
       return Atomics.load(winix_read_messenger, 0);
     },
 
@@ -322,7 +353,9 @@
       });
 
       // Wait for a response from the main thread about how many bytes were actually written, could be 0.
-      Atomics.wait(console_read_messenger, 0, -1);
+      while (Atomics.load(console_read_messenger, 0) === -1) {
+        Atomics.wait(console_read_messenger, 0, -1);
+      }
       let console_read_count = Atomics.load(console_read_messenger, 0);
       return console_read_count;
     },
@@ -694,7 +727,9 @@
               }
               // From here on guest code runs (relocations, constructors). Its traps, and the exceptions the host
               // unwinds the program with (exec, signal return), must pass through.
+              ++user_nesting;
               user_dylink.init(handle);
+              --user_nesting;
               return handle;
             },
             __winix_dl_sym: (handle, name, out) => {
@@ -717,6 +752,22 @@
               return 0;
             },
             __winix_dl_error: (buffer, capacity) => put_cstring(dl_error, Number(buffer), Number(capacity)),
+
+            // fork(), see FORK_MARKER. buffer is an Asyncify buffer: the addresses of its first free byte and of its
+            // end, followed by the space. Returns twice, or an error (negative).
+            __winix_fork: (buffer) => {
+              const exports = user_executable_instance.exports;
+              if (!exports.asyncify_start_unwind || !exports.__set_tls_base) return -ENOSYS;
+              if (exports.asyncify_get_state() === 2) {
+                exports.asyncify_stop_rewind();
+                fork_buffer = 0;
+                return fork_result;
+              }
+              if (user_nesting > 0) return -EAGAIN;
+              fork_buffer = Number(buffer);
+              exports.asyncify_start_unwind(buffer);
+              return 0;  // (Not seen by the program.)
+            },
 
             // To be correct, we should save AND restore these globals between the user instance and vmlinux instance:
             // __stack_pointer <-> __user_stack_pointer
@@ -794,13 +845,52 @@
         return woken;
       };
 
+      /// Where the marker for a fork()ed child goes: below the stack pointer, which is the same in parent and child.
+      const fork_marker = () => {
+        const stack_pointer = Number(user_executable_imports.env.__stack_pointer.value);
+        return new Uint32Array(memory.buffer, (stack_pointer & ~15) - 16, 2);
+      };
+
+      /// Calls the function that runs the program, which does not return, except to fork().
+      const run_user_entry = (instance, entry) => {
+        const exports = instance.exports;
+        user_nesting = 0;
+        for (;;) {
+          entry();
+          if (!fork_buffer || exports.asyncify_get_state() !== 1) {
+            return;
+          }
+          exports.asyncify_stop_unwind();
+
+          const marker = fork_marker();
+          marker[0] = FORK_MARKER;
+          marker[1] = fork_buffer;
+          // clone(SIGCHLD), with the stack and thread pointers the program has. (The libc has blocked all signals.)
+          fork_result = Number(vmlinux_instance.exports.wasm_syscall_5(
+            user_executable_imports.env.__stack_pointer.value, exports.__get_tls_base(),
+            Ulong(SYS_CLONE), Ulong(SIGCHLD), Ulong(0), Ulong(0), Ulong(0), Ulong(0)));
+          fork_marker()[0] = 0;  // (The memory may have grown.)
+          exports.asyncify_start_rewind(Ulong(fork_buffer));
+        }
+      };
+
       const user_executable_run = (instance) => {
-        if (should_call_clone_callback) {
+        const marker = should_call_clone_callback && instance.exports.asyncify_start_rewind ? fork_marker() : [0];
+        if (marker[0] === FORK_MARKER) {
+          // A fork()ed child. Its parent was running _start(), as only a process with a single task can fork.
+          should_call_clone_callback = false;
+          marker[0] = 0;
+          fork_buffer = marker[1];
+          fork_result = 0;
+          instance.exports.asyncify_start_rewind(Ulong(fork_buffer));
+          run_user_entry(instance, instance.exports._start);
+          throw new Error("Wasm function _start() returned (it should never return)!");
+        } else if (should_call_clone_callback) {
           // We have to reset this state, because if the clone callback calls exec, we have to run _start() instead!
           should_call_clone_callback = false;
 
           if (instance.exports.__libc_clone_callback) {
-            instance.exports.__libc_clone_callback();
+            run_user_entry(instance, instance.exports.__libc_clone_callback);
             throw new Error("Wasm function __libc_clone_callback() returned (it should never return)!");
           } else {
             throw new Error("Wasm function __libc_clone_callback() not defined!");
@@ -816,7 +906,7 @@
 
             // TLS: somewhat incorrectly contains 0 instead of the TP before exec(). Since we will anyway not care about
             // its value (__wasm_apply_data_relocs() called would have overwritten it in this case) it does not matter.
-            instance.exports._start();
+            run_user_entry(instance, instance.exports._start);
             throw new Error("Wasm function _start() returned (it should never return)!");
           } else {
             throw new Error("Wasm function _start() not defined!");

@@ -1,6 +1,8 @@
-blink 1.1.0 00fab28eea8820ab92cc5a0208ff4dab739f413a720ccab1222bf307910c4841 192758 - x86-64 Linux user-mode emulator (blink), used by apt for packages without a wasm build
+bash 5.3 b49c37fb09a6365fd87557ed1f9e344be23f27813b80b3ac905da168e6cdead8 1228936 - GNU bash, the Bourne Again SHell
+blink 1.1.0 70b0780ad94b0bf1a40e42081c58ccf57f87ad081f22a993d7a5e487f096803c 200400 - x86-64 Linux user-mode emulator (blink), used by apt for packages without a wasm build
 ca-certificates 2026.09.25 3f967dac05816f276e06e9af7c3ee0e3ded58a4a3c8850e3d6170bf0e6ef6402 108768 - Mozilla CA certificate bundle (/etc/ssl/cert.pem), for TLS in guest programs
 dltest 1 288696f95cdc4e309d0a6157ad2830ecb6b355c19d200ad8d60b5ffed21cb703 380743 - dlopen test program and shared objects (for tests/dlopen.mjs)
+forktest 1 68c86cfa3db866d51159b9015c4320cdd92ee3e2ac3b8ef06154fce6ec050c79 30174 - fork() test program (for tests/fork.mjs)
 git 2.56.1 7e01da095180f84e367c500a6a18b6ec4eb06cfac6278430072c63966ef32642 5359856 ca-certificates git version control, with https:// and http:// remotes (libcurl, OpenSSL)
 jq 1.7.1 dfecedf6f08ed42139a295719050c3f21ba692c01265a7cf96c9174944b494a1 940517 - jq, a command-line JSON processor
 lua 5.4.7 1cfb1ad0d1962aeeba92adf4284573f19a576e38dbe2c5c410a5434136c88d06 157126 - Lua 5.4 scripting language interpreter
