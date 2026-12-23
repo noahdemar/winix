@@ -10,14 +10,14 @@ build() {
 	fetch "$URL" "$SHA256" src.tar.gz
 	tar xzf src.tar.gz --strip-components=1
 	patch -p1 < "$REPO/packages/blink-wasm.patch"
-	# The guest has no threads or fixed-address mmap; fork is a snapshot and the JIT emits wasm (see blink-wasm.patch).
-	CC=cc ./configure --disable-threads --disable-sockets
+	# The guest has no fixed-address mmap; fork is a snapshot and the JIT emits wasm (see blink-wasm.patch).
+	CC=cc ./configure --disable-threads
 	# configure probes by running test programs, which cannot run when cross-compiling, so it turns off features
-	# the guest libc and kernel do have. Turn them back on (not threads, sockets, shared or anonymous mappings).
+	# the guest libc and kernel do have. Turn them back on (not threads, shared or anonymous mappings).
 	# FORK is the snapshot fork from blink-wasm.patch.
 	for f in FORK DEV_URANDOM DUP3 EPOLL_PWAIT1 FDATASYNC FEXECVE GETDOMAINNAME GETENTROPY GETRANDOM \
-		MEMCCPY MKFIFOAT PIPE2 PREADV REALPATH SCHED_GETAFFINITY SCHED_H SCHED_YIELD SEEKDIR SETGROUPS SETRESUID \
-		SETREUID STRCHRNUL STRUCT_TIMEZONE SYNC SYSINFO SYS_GETENTROPY SYS_GETRANDOM SYS_MOUNT_H VASPRINTF WAIT4; do
+		MEMCCPY MKFIFOAT PIPE2 PREADV REALPATH SCHED_GETAFFINITY SCHED_H SCHED_YIELD SCM_CREDENTIALS SEEKDIR SETGROUPS SETRESUID \
+		SETREUID SOCKATMARK STRCHRNUL STRUCT_TIMEZONE SYNC SYSINFO SYS_GETENTROPY SYS_GETRANDOM SYS_MOUNT_H VASPRINTF WAIT4; do
 		sed -i "s|^// #define HAVE_$f\$|#define HAVE_$f|" config.h
 	done
 	# clang 18 makes int-conversion an error; blink's fallback atomics (no stdatomic.h here) trip it.

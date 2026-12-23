@@ -356,7 +356,80 @@ _Noreturn void WinixRestore(int fd, int (*exec)(char *, char *, char **, char **
 #endif /* __wasm__ */
 '''
 
+# System calls upstream lacks that images use: setpriv sets capabilities, and event loops wake up with an eventfd. The
+# structures are the same on any Linux.
+WINIX_SYSCALLS = r'''#ifdef __wasm__
+static int SysCapget(struct Machine *m, i64 hdraddr, i64 dataaddr) {
+  u32 hdr[2], data[6] = {0};
+  if (CopyFromUserRead(m, hdr, hdraddr, sizeof(hdr)) == -1) return -1;
+  int rc = syscall(SYS_capget, hdr, dataaddr ? data : 0);
+  if (CopyToUserWrite(m, hdraddr, hdr, sizeof(hdr)) == -1) return -1;
+  if (rc != -1 && dataaddr) return CopyToUserWrite(m, dataaddr, data, sizeof(data));
+  return rc;
+}
+
+static int SysCapset(struct Machine *m, i64 hdraddr, i64 dataaddr) {
+  u32 hdr[2], data[6];
+  if (CopyFromUserRead(m, hdr, hdraddr, sizeof(hdr)) == -1) return -1;
+  if (CopyFromUserRead(m, data, dataaddr, sizeof(data)) == -1) return -1;
+  return syscall(SYS_capset, hdr, data);
+}
+
+static int SysEventfd2(struct Machine *m, u32 count, i32 flags) {
+  int lim, fildes;
+  if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
+  if ((fildes = eventfd(count, flags)) != -1) {
+    if (fildes >= lim) {
+      close(fildes);
+      return emfile();
+    }
+    LOCK(&m->system->fds.lock);
+    unassert(AddFd(&m->system->fds, fildes,
+                   O_RDWR | (flags & EFD_CLOEXEC ? O_CLOEXEC : 0) |
+                       (flags & EFD_NONBLOCK ? O_NDELAY : 0)));
+    UNLOCK(&m->system->fds.lock);
+  }
+  return fildes;
+}
+
+static int SysEventfd(struct Machine *m, u32 count) {
+  return SysEventfd2(m, count, 0);
+}
+#endif
+
+'''
+
 edit(root + '/blink/syscall.c', [
+    # setgroups(0, NULL), to drop them all.
+    ('  int i;\n  gid_t *group;\n  const u8 *group_linux;\n', '  int i;\n  gid_t *group;\n  const u8 *group_linux;\n  if (!size) return setgroups(0, 0);\n'),
+    ('#include <sys/file.h>\n', '#ifdef __wasm__\n#include <sys/eventfd.h>\n#include <sys/prctl.h>\n#include <sys/syscall.h>\n#endif\n'
+     '#include <sys/file.h>\n'),
+    ('static int SysPrctl(struct Machine *m, int op,', WINIX_SYSCALLS + 'static int SysPrctl(struct Machine *m, int op,'),
+    ('    SYSCALL(5, 0x09D, "prctl", SysPrctl, STRACE_5);\n', '''#ifdef __wasm__
+    SYSCALL(2, 0x07D, "capget", SysCapget, STRACE_2);
+    SYSCALL(2, 0x07E, "capset", SysCapset, STRACE_2);
+    SYSCALL(1, 0x11C, "eventfd", SysEventfd, STRACE_1);
+    SYSCALL(2, 0x122, "eventfd2", SysEventfd2, STRACE_2);
+#endif
+    SYSCALL(5, 0x09D, "prctl", SysPrctl, STRACE_5);
+'''),
+    # What programs that change users (setpriv, su-exec) and daemons set. Same numbers and meaning on any Linux.
+    ('''    case PR_GET_SECCOMP_LINUX:
+    case PR_SET_SECCOMP_LINUX:
+''', '''#ifdef __wasm__
+    case 1:   // PR_SET_PDEATHSIG
+    case 3:   // PR_GET_DUMPABLE
+    case 4:   // PR_SET_DUMPABLE
+    case 7:   // PR_GET_KEEPCAPS
+    case 8:   // PR_SET_KEEPCAPS
+    case 23:  // PR_CAPBSET_READ
+    case 39:  // PR_GET_NO_NEW_PRIVS
+    case 47:  // PR_CAP_AMBIENT
+      return prctl(op, arg2, arg3, arg4, arg5);
+#endif
+    case PR_GET_SECCOMP_LINUX:
+    case PR_SET_SECCOMP_LINUX:
+'''),
     ('static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {\n',
      '#ifdef __wasm__\nstatic int WinixFork(struct Machine *, u64, u64, u64);\n#endif\n\n'
      'static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {\n'),
@@ -366,6 +439,18 @@ edit(root + '/blink/syscall.c', [
 ])
 with open(root + '/blink/syscall.c', 'a') as f:
     f.write(WINIX_FORK)
+
+edit(root + '/blink/ioctl.c', [
+    ('''#ifdef SIOCSPGRP
+    case SIOCSPGRP_LINUX:
+''', '''#if defined(__wasm__) && defined(FIOASYNC)
+    case 0x5452:  // FIOASYNC: nginx's master and workers signal each other over it
+      return IoctlSetInt32(m, fildes, FIOASYNC, addr);
+#endif
+#ifdef SIOCSPGRP
+    case SIOCSPGRP_LINUX:
+'''),
+])
 
 edit(root + '/blink/blink.c', [
     ('int main(int argc, char *argv[]) {\n',

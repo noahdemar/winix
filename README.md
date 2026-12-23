@@ -64,12 +64,71 @@ await w.exec('wget -q -O - http://example.com/ | head -c 100');
 - `apt-get install -y pip` gives `pip` (and `python`), which installs pure-Python packages from PyPI:
   `pip install requests` works. C extension modules load (see Shared objects), but they have to be built for winix:
   pip picks no binary wheels from PyPI, since the guest's platform tag (`linux_wasm32`) matches none, and the guest
-  has no compiler to build one from source. Python's `subprocess` works (through `clone()`; there is no `fork()`),
-  except with `preexec_fn`.
+  has no compiler to build one from source. Python's `subprocess` works (through `clone()`; this Python is not built
+  for `fork()`), except with `preexec_fn`.
 - Without `net`, connections fail with ENETUNREACH. `/__wisp` makes connections for anyone who can reach it, so in
   production point `wisp()` at your own server and restrict it.
 
 Focused check (no internet needed): `node tests/net.mjs` with the server above running.
+
+## fork()
+
+Processes can really `fork()`: the child is a copy of the parent with the same addresses, the two do not see each
+other's writes, and `MAP_SHARED` memory is shared. `apt-get install -y bash` gives GNU bash built on it: subshells,
+pipelines of shell code, process substitution, coprocesses and job control.
+
+Wasm and a no-MMU kernel each stand in the way, and each has its own answer:
+
+- **The call stack.** Wasm code can neither read its stack nor make one. A program that forks is therefore built with
+  Binaryen's [Asyncify](https://github.com/WebAssembly/binaryen/blob/main/src/passes/Asyncify.cpp): `fork()` unwinds
+  the stack into the program's memory, the host makes the system call, and parent and child each rewind from their
+  own copy (`patches/musl/0004`, `patches/runtime/0009`). In a recipe, call `make_forkable FILE` after linking.
+- **The addresses.** Pointers cannot be relocated, so the child has to live where its parent does, and there is only
+  one memory. The two take turns in it, as processes did in early UNIX and in MINIX on the 68000: the memory of the
+  one that runs is in place, and the others' is kept in shadow copies that the kernel exchanges when it switches
+  between them (`patches/kernel/0010`, `mm/nommu_fork.c`). Such processes share one virtual CPU. `exec()` or `exit()`
+  ends that, and a process that is alone again pays nothing.
+
+A `fork()`, `exit()` and `wait()` of a small program take about 9 ms. Limits:
+
+- Only programs built for it can fork; in others `fork()` fails with `ENOSYS`. The packages other than `bash` are not:
+  Python and git start processes with `clone()`, and Asyncify makes code larger and slower.
+- `fork()` fails with `EAGAIN` in a process with several threads, in a signal handler and in a constructor.
+- Every switch between a parent and child costs a pass over their private memory, so a large process should `exec()`
+  or exit soon after it forks. One that computes without making system calls holds up its relatives meanwhile.
+
+Focused check: `node tests/fork.mjs` (build first: `scripts/build.sh packages forktest bash`).
+
+## Docker and OCI images
+
+`oci` runs images from Docker Hub and other registries, unmodified:
+
+```js
+const w = await Winix.boot({ fetch: proxyFetch(), net: wisp('/__wisp') });
+await w.exec('oci run alpine:3.20 cat /etc/os-release');
+await w.exec('oci run nginx:alpine >/tmp/log 2>&1 &');
+const page = await w.guestFetch(80, '/'); // "Welcome to nginx!", once it is up
+```
+
+It pulls the image from its registry (`oci pull`) or reads a `docker save` or OCI layout archive (`oci load FILE.tar`),
+checks every blob's SHA-256, unpacks the layers with their whiteouts, and runs the image's entrypoint in a `chroot`
+with its environment and working directory. `-e`, `-w`, `-v` and `--entrypoint` work as in `docker run`; see `oci` for
+the other commands. The programs are x86-64 machine code, run by Blink (see below), which is installed on first use.
+
+Known to work: `hello-world`, `alpine`, `busybox`, `debian` (glibc), `python` (with `os.fork` and `subprocess`) and
+`nginx` (its master and worker processes, serving pages). Limits:
+
+- **No threads.** Blink is built without them, so programs that need threads stop: `redis`, and anything on Go, Node.js
+  or Java.
+- It is emulation, and slow for large programs: Python takes seconds to start, and longer the first time, since its
+  image has no compiled bytecode. Native packages are much faster where there is one.
+- It is not a container: no namespaces, cgroups or separate users, and all runs of an image share its files. Do not
+  count on it to contain a program; the browser's sandbox does that.
+- Registries do not allow cross-origin requests, so pulling needs a proxy (`proxyFetch()`). Only public images, and
+  no zstd-compressed layers.
+
+Focused check: `node tests/oci.mjs` (build first: `scripts/build.sh packages blink`; `WINIX_TEST_NET=1` adds images from
+Docker Hub).
 
 ## Packages
 
@@ -79,7 +138,7 @@ Focused check (no internet needed): `node tests/net.mjs` with the server above r
    `pkgs/sqlite_<ver>_<hash>.tar.gz` from next to the page (the guest's `winix://` URLs), checks its SHA-256 against
    `pkgs/index.txt`, and unpacks it at `/`. Archive names include a content hash, so browsers cache them forever.
    Available: `sqlite` (sqlite3), `lua`, `jq`, `zlib`, `python` (CPython 3.12 with `ssl` and `sqlite3`), `pip`,
-   `numpy`, `pandas`, `git`, `openssl`, `ca-certificates`, `blink`. Dependencies are installed first (`pandas`
+   `numpy`, `pandas`, `git`, `bash` (see fork()), `openssl`, `ca-certificates`, `blink`. Dependencies are installed first (`pandas`
    brings `numpy`, which brings `python`; `python`, `git` and `openssl` bring `ca-certificates`).
 2. **Fallback (broad, slower):** anything else is resolved against Alpine Linux's x86-64 repositories (`main` and
    `community`, with dependencies), unpacked into `/opt/x86`, and given a wrapper in `/usr/bin` that runs it under
@@ -109,7 +168,7 @@ const w = await Winix.boot({ net: wisp('/__wisp') });
 await w.exec('apt-get install -y git && git clone --depth 1 https://github.com/octocat/Hello-World.git');
 ```
 
-The guest has no `fork()`: git starts its commands through a `clone()` callback (`packages/git-clone-spawn.patch`),
+git is not built for `fork()`: it starts its commands through a `clone()` callback (`packages/git-clone-spawn.patch`),
 its background work runs in threads, and `/etc/gitconfig` keeps maintenance in the foreground. No ssh remotes, and
 no programs written in Perl or Tcl (`git send-email`, `gitk`, ...). Focused check: `node tests/git.mjs`
 (`WINIX_TEST_NET=1` adds an https clone from github.com).
@@ -166,7 +225,10 @@ extension module in the guest (build first: `scripts/build.sh packages python dl
 
 - `fork()` is a snapshot: the guest process is plain data in Blink (registers plus its own page tables), so it is
   streamed through a pipe into a freshly exec'd Blink that rebuilds it and resumes with `rax=0`. Host file
-  descriptors carry over the exec. This gives x86 programs `fork`, `vfork`, pipes and `wait4`.
+  descriptors carry over the exec. This gives x86 programs `fork`, `vfork`, pipes and `wait4`. (Unlike the guest's own
+  `fork()`, it does not share `MAP_SHARED` memory between the two.)
+- Sockets are on, and system calls that images need are added: `capget`/`capset`, `eventfd`, `ioctl(FIOASYNC)` and
+  more of `prctl` (`setpriv` in an entrypoint, nginx's workers).
 - ELF segments are copied into anonymous memory instead of `mmap`ped per page; host `mprotect`/partial `munmap`
   (unavailable without an MMU) become no-ops, since guest page permissions live in Blink's own page tables.
 - Upstream bug: without threads, `InvalidateSystem` never flushed the TLB, so `mprotect` never took effect.
@@ -303,20 +365,23 @@ Our changes on top of upstream live in `patches/`:
   section (python3 asks for 4 MiB, paired with CPython's WASI C recursion limit of 500, so deep recursion raises
   `RecursionError` instead of running off the stack); brk no longer shares the stack's area. Read-only `MAP_SHARED`
   mappings of regular files become private copies, since ramfs can only share contiguous pages (pip's HTTP cache).
+  And `fork()` without an MMU (`0010`, see fork()).
 - `musl/`: fixes the signal trampoline, which read `SA_SIGINFO`'s `info` pointer from address 8 instead of the
   signal frame, so every `sa_sigaction` handler trapped with a signature mismatch. And threads: `pthread_create`'s
   thread pointer never reached `clone()`, so a new thread ran with a null one, wrote its state over address 0 (the
   kernel's memory) and ended the whole process when it finished. A thread now also gets its own copy of the
-  program's thread-local data. `fork()` fails with `ENOSYS` instead of making a malformed `clone()` call.
+  program's thread-local data. And the libc's side of `fork()` (`0004`, which replaces `0003`'s `ENOSYS`).
 - `busybox/`: vfork-safe clone callbacks, plus the applet config.
 - `quickjs/`: a port that runs without worker threads and with a small stack.
 - `runtime/`: console output is sequenced across Web Workers and decoded as one byte stream; host side of
-  `/dev/winix` and of `dlopen` (see Shared objects); the exception tag packages use for `longjmp`; and signal delivery no longer crashes programs that
+  `/dev/winix`, of `dlopen` (see Shared objects) and of `fork()`; the exception tag packages use for `longjmp`; and signal delivery no longer crashes programs that
   never call `clone()` (it called their missing `__set_tls_base`). A `clone()` child or thread no longer re-applies
   the program's data relocations, which reset relocated pointers in the parent's live memory (CPython's float
   formatting pool, among others) and corrupted its heap.
+  Waits for the page's answer check that there is one (`0010`): a late wakeup from the previous answer could end a
+  guest read early, which cut downloads short, or let two tasks run on one virtual CPU.
 
-`guest/` holds `winixd`, `curl` and the `/init` that starts `winixd`; `guest/winix-proto.h` defines the frame
+`guest/` holds `winixd`, `curl`, `apt`, `oci` and the `/init` that starts `winixd`; `guest/winix-proto.h` defines the frame
 format shared with `src/winix.js`.
 
 See `docs/runtime-notes.md` for how the runtime works.

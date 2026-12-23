@@ -69,6 +69,19 @@
    Jitter(A, "B"      // res0 = GetRegOrMem(RexbRm)
              "r0a1="  // arg1 = res0
              "q");    // arg0 = machine
+--- a/blink/ioctl.c
++++ b/blink/ioctl.c
+@@ -378,6 +378,10 @@
+     case FIOSETOWN_LINUX:
+       return IoctlSetInt32(m, fildes, FIOSETOWN, addr);
+ #endif
++#if defined(__wasm__) && defined(FIOASYNC)
++    case 0x5452:  // FIOASYNC: nginx's master and workers signal each other over it
++      return IoctlSetInt32(m, fildes, FIOASYNC, addr);
++#endif
+ #ifdef SIOCSPGRP
+     case SIOCSPGRP_LINUX:
+       return IoctlSetInt32(m, fildes, SIOCSPGRP, addr);
 --- a/blink/jit.c
 +++ b/blink/jit.c
 @@ -1,3 +1,4 @@
@@ -1820,7 +1833,19 @@
           "a1i"  // arg1 = pc
 --- a/blink/syscall.c
 +++ b/blink/syscall.c
-@@ -399,6 +399,10 @@
+@@ -34,6 +34,11 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#ifdef __wasm__
++#include <sys/eventfd.h>
++#include <sys/prctl.h>
++#include <sys/syscall.h>
++#endif
+ #include <sys/file.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+@@ -399,6 +404,10 @@
  #endif
  }
  
@@ -1831,7 +1856,7 @@
  static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
    int pid, newpid = 0;
    _Atomic(int) *ctid_ptr;
-@@ -423,7 +427,11 @@
+@@ -423,7 +432,11 @@
      LOCK(&m->system->jit.lock);
  #endif
    }
@@ -1843,7 +1868,92 @@
  #ifdef __HAIKU__
    // haiku wipes tls after fork() in child
    // https://dev.haiku-os.org/ticket/17896
-@@ -5732,3 +5740,301 @@
+@@ -991,6 +1004,45 @@
+   }
+ }
+ 
++#ifdef __wasm__
++static int SysCapget(struct Machine *m, i64 hdraddr, i64 dataaddr) {
++  u32 hdr[2], data[6] = {0};
++  if (CopyFromUserRead(m, hdr, hdraddr, sizeof(hdr)) == -1) return -1;
++  int rc = syscall(SYS_capget, hdr, dataaddr ? data : 0);
++  if (CopyToUserWrite(m, hdraddr, hdr, sizeof(hdr)) == -1) return -1;
++  if (rc != -1 && dataaddr) return CopyToUserWrite(m, dataaddr, data, sizeof(data));
++  return rc;
++}
++
++static int SysCapset(struct Machine *m, i64 hdraddr, i64 dataaddr) {
++  u32 hdr[2], data[6];
++  if (CopyFromUserRead(m, hdr, hdraddr, sizeof(hdr)) == -1) return -1;
++  if (CopyFromUserRead(m, data, dataaddr, sizeof(data)) == -1) return -1;
++  return syscall(SYS_capset, hdr, data);
++}
++
++static int SysEventfd2(struct Machine *m, u32 count, i32 flags) {
++  int lim, fildes;
++  if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
++  if ((fildes = eventfd(count, flags)) != -1) {
++    if (fildes >= lim) {
++      close(fildes);
++      return emfile();
++    }
++    LOCK(&m->system->fds.lock);
++    unassert(AddFd(&m->system->fds, fildes,
++                   O_RDWR | (flags & EFD_CLOEXEC ? O_CLOEXEC : 0) |
++                       (flags & EFD_NONBLOCK ? O_NDELAY : 0)));
++    UNLOCK(&m->system->fds.lock);
++  }
++  return fildes;
++}
++
++static int SysEventfd(struct Machine *m, u32 count) {
++  return SysEventfd2(m, count, 0);
++}
++#endif
++
+ static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
+                     i64 arg5) {
+   switch (op) {
+@@ -1012,6 +1064,17 @@
+     case PR_SET_NO_NEW_PRIVS_LINUX:
+       return einval();
+ #endif
++#ifdef __wasm__
++    case 1:   // PR_SET_PDEATHSIG
++    case 3:   // PR_GET_DUMPABLE
++    case 4:   // PR_SET_DUMPABLE
++    case 7:   // PR_GET_KEEPCAPS
++    case 8:   // PR_SET_KEEPCAPS
++    case 23:  // PR_CAPBSET_READ
++    case 39:  // PR_GET_NO_NEW_PRIVS
++    case 47:  // PR_CAP_AMBIENT
++      return prctl(op, arg2, arg3, arg4, arg5);
++#endif
+     case PR_GET_SECCOMP_LINUX:
+     case PR_SET_SECCOMP_LINUX:
+       // avoid noisy feature check warnings in cosmopolitan
+@@ -5045,6 +5108,7 @@
+   int i;
+   gid_t *group;
+   const u8 *group_linux;
++  if (!size) return setgroups(0, 0);
+   if (!(group_linux = (const u8 *)SchlepR(m, addr, (size_t)size * 4)) ||
+       !(group = (gid_t *)AddToFreeList(m, malloc(size * sizeof(gid_t))))) {
+     return -1;
+@@ -5667,6 +5731,12 @@
+     SYSCALL(3, 0x076, "getresuid", SysGetresuid, STRACE_3);
+     SYSCALL(3, 0x077, "setresgid", SysSetresgid, STRACE_SETRESGID);
+     SYSCALL(3, 0x078, "getresgid", SysGetresgid, STRACE_3);
++#ifdef __wasm__
++    SYSCALL(2, 0x07D, "capget", SysCapget, STRACE_2);
++    SYSCALL(2, 0x07E, "capset", SysCapset, STRACE_2);
++    SYSCALL(1, 0x11C, "eventfd", SysEventfd, STRACE_1);
++    SYSCALL(2, 0x122, "eventfd2", SysEventfd2, STRACE_2);
++#endif
+     SYSCALL(5, 0x09D, "prctl", SysPrctl, STRACE_5);
+ #if !defined(DISABLE_OVERLAYS) || !defined(DISABLE_VFS)
+     SYSCALL(1, 0x0A1, "chroot", SysChroot, STRACE_CHROOT);
+@@ -5732,3 +5802,301 @@
    CollectGarbage(m, mark);
    m->insyscall = false;
  }

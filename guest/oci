@@ -1,0 +1,289 @@
+#!/usr/bin/qjs --std
+// oci: run OCI (Docker) images in winix, as they are. Pulls an image from its registry, or loads a `docker save` or
+// OCI layout archive, checks every blob's SHA-256, unpacks the layers (with their whiteouts) into a directory, and
+// runs the image's entrypoint chrooted there with its environment and working directory. The programs are x86-64
+// machine code, which blink (`apt-get install blink`, done on first use) runs; see README.md for the limits.
+import * as std from 'std';
+import * as os from 'os';
+
+const STORE = '/var/lib/oci';
+const HOST = '.winix';  // directory in an image's root for the programs winix adds to it
+const TYPES = [
+	'application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json',
+	'application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json',
+];
+
+const USAGE = `usage: oci pull IMAGE
+       oci load FILE.tar [NAME]                 (from docker save, or an OCI layout)
+       oci run [OPTIONS] IMAGE [COMMAND [ARG...]]
+           -e NAME=VALUE  -w DIR  -v HOSTPATH:PATH  --entrypoint PROGRAM
+       oci images | oci inspect IMAGE | oci rmi IMAGE
+IMAGE is [REGISTRY/]NAME[:TAG|@DIGEST], from Docker Hub by default. All runs of an image share its files.
+`;
+
+class Fail extends Error {}
+const fail = (message, code = 1) => { throw Object.assign(new Fail(message), { code }); };
+const note = (text) => { std.err.puts(text + '\n'); std.err.flush(); };
+const exists = (path) => os.lstat(path)[1] === 0;
+const isDir = (path) => { const [st, err] = os.stat(path); return !err && (st.mode & os.S_IFMT) === os.S_IFDIR; };
+const run = (args, options = {}) => os.exec(args, options);
+const must = (args, what) => { if (run(args) !== 0) fail(what ?? `${args[0]} failed`); };
+const quote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+
+/// The output of a command, or null if it fails.
+const output = (args) => {
+	const f = std.popen(args.map(quote).join(' '), 'r');
+	const text = f.readAsString();
+	return f.close() === 0 ? text : null;
+};
+const readJson = (path) => JSON.parse(std.loadFile(path) ?? fail(`cannot read ${path}`));
+const writeFile = (path, text) => {
+	const f = std.open(path, 'w') ?? fail(`cannot write ${path}`);
+	f.puts(text);
+	f.close();
+};
+
+/// [REGISTRY/]NAME[:TAG|@DIGEST], completed the way docker does.
+const parseImage = (text) => {
+	const m = /^(?:([^\/]+)\/)?([a-z0-9._\/-]+?)(?::([\w][\w.-]*))?(?:@(sha256:[0-9a-f]{64}))?$/.exec(text);
+	let [, registry, name, tag, digest] = m ?? fail(`invalid image name: ${text}`);
+	if (registry && !/[.:]|^localhost$/.test(registry)) [registry, name] = [undefined, `${registry}/${name}`];
+	if (!registry || registry === 'docker.io' || registry === 'index.docker.io') {
+		registry = 'registry-1.docker.io';
+		if (!name.includes('/')) name = `library/${name}`;
+	}
+	const reference = digest ?? tag ?? 'latest';
+	return { registry, name, reference, dir: `${STORE}/${`${registry}/${name}`.replace(/[^\w.-]/g, '_')}_${reference.replace(':', '-')}` };
+};
+
+const checkDigest = (path, digest) => {
+	if (!/^sha256:[0-9a-f]{64}$/.test(digest)) fail(`unsupported digest: ${digest}`);
+	if ((output(['sha256sum', path]) ?? '').slice(0, 64) !== digest.slice(7)) fail(`checksum mismatch: ${digest}`);
+};
+
+/// --- Registry ---------------------------------------------------------------------------------------------------
+const connect = ({ registry, name }, tmp) => {
+	const base = `${registry.startsWith('localhost') ? 'http' : 'https'}://${registry}/v2/${name}`;
+	let auth = [];
+	const get = (path, file, accept = []) => {
+		// With retries: a download through the page's fetch occasionally drops mid-transfer.
+		const request = (tries = 3) => {
+			const status = output(['curl', '-sS', '-o', file, '-w', '%{http_code}', ...auth,
+				...accept.flatMap((t) => ['-H', `Accept: ${t}`]), `${base}/${path}`]);
+			return status?.trim() || (tries > 1 ? (os.sleep(1000), request(tries - 1)) : '');
+		};
+		let status = request();
+		if (status === '401' && !auth.length) {
+			// An anonymous token. (curl here does not report headers of a failed request alone, hence -i.)
+			const head = output(['curl', '-s', '-i', `${base}/${path}`]) ?? '';
+			const challenge = /^www-authenticate:\s*Bearer (.*)$/im.exec(head)?.[1] ?? fail(`${registry}: access denied`);
+			const p = Object.fromEntries([...challenge.matchAll(/(\w+)="([^"]*)"/g)].map((x) => [x[1], x[2]]));
+			const query = `service=${encodeURIComponent(p.service ?? '')}&scope=${encodeURIComponent(`repository:${name}:pull`)}`;
+			const reply = JSON.parse(output(['curl', '-sSf', `${p.realm}?${query}`]) ?? fail(`${registry}: no access token`));
+			auth = ['-H', `Authorization: Bearer ${reply.token ?? reply.access_token}`];
+			status = request();
+		}
+		if (status === '401' || status === '403' || status === '404') fail(`${registry}/${name}: not found, or not public`);
+		if (status !== '200') fail(`${registry}: cannot fetch ${path} (${status || 'no response'})`);
+		return file;
+	};
+	return {
+		manifest: (reference) => get(`manifests/${reference}`, `${tmp}/manifest`, TYPES),
+		blob: (digest) => get(`blobs/${digest}`, `${tmp}/blob`),
+	};
+};
+
+/// --- Images -----------------------------------------------------------------------------------------------------
+/// Follows an index to the manifest for x86-64 Linux. open(reference) gives the path of a manifest's file.
+const findManifest = (open, reference) => {
+	for (let depth = 0; depth < 4; depth++) {
+		const file = open(reference);
+		if (reference.startsWith('sha256:')) checkDigest(file, reference);
+		const manifest = readJson(file);
+		if (manifest.layers) return manifest;
+		if (!manifest.manifests) fail('unsupported manifest (schema 1 images are too old)');
+		const has = (m) => !m.platform || (m.platform.os === 'linux' && m.platform.architecture === 'amd64');
+		reference = (manifest.manifests.find(has) ?? fail('the image has no linux/amd64 version')).digest;
+	}
+	fail('image index nested too deeply');
+};
+
+/// Unpacks one layer over root. A layer deletes files below it with whiteouts: .wh.NAME hides NAME, and .wh..wh..opq
+/// everything the layers below have in its directory.
+const applyLayer = (file, root, mediaType) => {
+	if (/zstd/.test(mediaType)) fail('zstd-compressed layers are not supported');
+	const f = std.open(file, 'rb');
+	const magic = [f.getByte(), f.getByte()];
+	f.close();
+	const z = magic[0] === 0x1f && magic[1] === 0x8b ? 'z' : '';
+	const names = output(['tar', `t${z}f`, file]) ?? fail('damaged layer');
+	const whiteouts = [];
+	for (let name of names.split('\n')) {
+		name = name.replace(/^(\.?\/)+/, '');
+		if (!name) continue;
+		if (name.split('/').includes('..')) fail(`layer has an unsafe path: ${name}`);
+		const slash = name.lastIndexOf('/') + 1, dir = name.slice(0, slash), base = name.slice(slash);
+		if (!base.startsWith('.wh.')) continue;
+		whiteouts.push(`${root}/${name}`);
+		if (base === '.wh..wh..opq') run(['find', `${root}/${dir}`, '-mindepth', '1', '-delete'], { stderr: devNull() });
+		else run(['rm', '-rf', `${root}/${dir}${base.slice(4)}`]);
+	}
+	must(['tar', `x${z}f`, file, '-C', root], 'cannot unpack a layer');
+	if (whiteouts.length) run(['rm', '-f', ...whiteouts]);
+};
+let null_fd = -1;
+const devNull = () => (null_fd < 0 ? (null_fd = os.open('/dev/null', os.O_RDWR)) : null_fd);
+
+/// Installs an image into dir, from open.manifest(reference) and open.blob(digest).
+const install = (dir, label, reference, open) => {
+	const part = `${dir}.part`;
+	run(['rm', '-rf', part]);
+	must(['mkdir', '-p', `${part}/rootfs`]);
+	try {
+		const manifest = findManifest(open.manifest, reference);
+		const configFile = open.blob(manifest.config.digest);
+		checkDigest(configFile, manifest.config.digest);
+		const config = readJson(configFile);
+		if (config.architecture && config.architecture !== 'amd64') fail(`the image is for ${config.architecture}, not amd64`);
+		must(['cp', configFile, `${part}/config.json`]);
+		manifest.layers.forEach((layer, i) => {
+			note(`${layer.digest.slice(7, 19)}: layer ${i + 1} of ${manifest.layers.length} (${(layer.size / 1048576).toFixed(1)} MB)`);
+			const file = open.blob(layer.digest);
+			checkDigest(file, layer.digest);
+			applyLayer(file, `${part}/rootfs`, layer.mediaType ?? '');
+			if (open.temporary) os.remove(file);
+		});
+		writeFile(`${part}/name`, label);
+		run(['rm', '-rf', dir]);
+		if (os.rename(part, dir) !== 0) fail(`cannot create ${dir}`);
+	} catch (error) {
+		run(['rm', '-rf', part]);
+		throw error;
+	}
+	note(`${label}: ready`);
+};
+
+const withTemp = (f) => {
+	const tmp = `/tmp/oci.${os.getpid?.() ?? Date.now()}`;
+	must(['mkdir', '-p', tmp]);
+	try { return f(tmp); } finally { run(['rm', '-rf', tmp]); }
+};
+
+const pull = (text) => withTemp((tmp) => {
+	const image = parseImage(text);
+	note(`Pulling ${text} from ${image.registry}`);
+	install(image.dir, text, image.reference, { ...connect(image, tmp), temporary: true });
+	return image.dir;
+});
+
+const load = (file, name) => withTemp((tmp) => {
+	must(['tar', 'xf', file, '-C', tmp], `cannot read ${file}`);
+	const blob = (digest) => `${tmp}/blobs/${digest.replace(':', '/')}`;
+	const old = exists(`${tmp}/manifest.json`) ? readJson(`${tmp}/manifest.json`)[0] : null;
+	name ??= old?.RepoTags?.[0] ?? fail('the archive does not name its image: give a name');
+	if (!exists(`${tmp}/index.json`)) fail('not an OCI layout (docker save writes one since Docker 25)');
+	install(parseImage(name).dir, name, '', { manifest: (reference) => (reference ? blob(reference) : `${tmp}/index.json`), blob });
+});
+
+/// --- Running ----------------------------------------------------------------------------------------------------
+/// The path of a program in the image, as execvp() would find it there.
+const findProgram = (root, name, path, cwd) => {
+	if (name.includes('/')) return name.startsWith('/') ? name : `${cwd.replace(/\/$/, '')}/${name}`;
+	// (lstat: a link's target is a path in the image, not here.)
+	const dir = path.split(':').find((d) => d && exists(`${root}${d}/${name}`));
+	return dir ? `${dir}/${name}` : fail(`${name}: not found in the image`, 127);
+};
+
+const start = (args) => {
+	const env = [], volumes = [];
+	let cwd = null, entrypoint = null;
+	for (; args.length && args[0].startsWith('-'); args.shift()) {
+		let [, option, value] = /^(--?[\w-]+)(?:=(.*))?$/s.exec(args[0]) ?? fail(`invalid option: ${args[0]}`);
+		const next = () => value ?? (args.shift(), args[0] ?? fail(`${option} needs a value`));
+		if (option === '-e' || option === '--env') env.push(next());
+		else if (option === '-w' || option === '--workdir') cwd = next();
+		else if (option === '-v' || option === '--volume') volumes.push(next());
+		else if (option === '--entrypoint') entrypoint = next();
+		// Accepted from docker's command line: there is one network, one user, and a terminal if we have one.
+		else if (['--name', '-p', '--publish', '--network', '-h', '--hostname', '--platform'].includes(option)) next();
+		else if (!/^(--rm|-i|-t|-it|-ti|--init|--interactive|--tty)$/.test(option)) fail(`option not supported: ${option}`);
+	}
+	const text = args.shift() ?? fail(USAGE, 2);
+	const image = parseImage(text);
+	const dir = isDir(image.dir) ? image.dir : pull(text);
+	const root = `${dir}/rootfs`;
+	const config = readJson(`${dir}/config.json`).config ?? {};
+
+	if (!exists('/usr/bin/blink')) must(['sh', '-c', 'apt-get install -y blink >&2'], 'cannot install blink');
+
+	const command = entrypoint !== null ? [entrypoint, ...args]
+		: [...(config.Entrypoint ?? []), ...(args.length ? args : config.Cmd ?? [])];
+	if (!command.length) fail('the image names no command to run: give one');
+	const vars = new Map([['PATH', '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'], ['HOME', '/root'], ['HOSTNAME', 'winix']]);
+	if (std.getenv('TERM')) vars.set('TERM', std.getenv('TERM'));
+	for (const v of [...(config.Env ?? []), ...env]) {
+		const i = v.indexOf('=');
+		if (i > 0) vars.set(v.slice(0, i), v.slice(i + 1));
+		else if (std.getenv(v) !== undefined) vars.set(v, std.getenv(v));
+	}
+	cwd ??= config.WorkingDir || '/';
+	const program = findProgram(root, command[0], vars.get('PATH'), cwd);
+
+	// What the image's root needs from ours. blink is started from inside it, and starts itself again to fork.
+	must(['mkdir', '-p', ...['proc', 'sys', 'dev', 'tmp', 'etc', HOST].map((d) => `${root}/${d}`), `${root}${cwd}`]);
+	for (const p of ['/usr/bin/blink', '/bin/busybox']) must(['cp', '-f', p, `${root}/${HOST}/`]);
+	const mounts = [['/proc', '/proc'], ['/sys', '/sys'], ['/dev', '/dev']];
+	for (const v of volumes) {
+		const [from, to] = v.split(':');
+		if (!to?.startsWith('/') || !exists(from)) fail(`invalid volume: ${v}`);
+		if (isDir(from)) must(['mkdir', '-p', `${root}${to}`]);
+		else must(['sh', '-c', 'mkdir -p "${1%/*}" && : >> "$1"', 'sh', `${root}${to}`]);
+		mounts.push([from, to]);
+	}
+	if (exists('/etc/resolv.conf')) run(['cp', '-f', '/etc/resolv.conf', `${root}/etc/resolv.conf`], { stderr: devNull() });
+	const mounted = [];
+	try {
+		for (const [from, to] of mounts) {
+			must(['mount', '-o', 'bind', from, `${root}${to}`], `cannot mount ${from}`);
+			mounted.unshift(`${root}${to}`);
+		}
+		std.out.flush();
+		return run(['chroot', root, `/${HOST}/busybox`, 'sh', '-c', `cd "$1" && shift && exec /${HOST}/blink "$@"`, 'sh',
+			cwd, program, ...command.slice(1)], { env: Object.fromEntries(vars) });
+	} finally {
+		for (const m of mounted) run(['umount', m], { stderr: devNull() });
+	}
+};
+
+const images = () => {
+	const [names] = os.readdir(STORE);
+	for (const n of (names ?? []).sort()) {
+		if (!exists(`${STORE}/${n}/name`)) continue;
+		const size = (output(['du', '-sm', `${STORE}/${n}/rootfs`]) ?? '?').split('\t')[0];
+		print(`${std.loadFile(`${STORE}/${n}/name`)}\t${size} MB`);
+	}
+	return 0;
+};
+const installed = (text) => {
+	const { dir } = parseImage(text ?? fail(USAGE, 2));
+	return isDir(dir) ? dir : fail(`no such image: ${text}`);
+};
+
+const commands = {
+	pull: ([image]) => { pull(image ?? fail(USAGE, 2)); return 0; },
+	load: ([file, name]) => { load(file ?? fail(USAGE, 2), name); return 0; },
+	run: start,
+	images,
+	inspect: ([image]) => { print(JSON.stringify(readJson(`${installed(image)}/config.json`), null, 2)); return 0; },
+	rmi: ([image]) => run(['rm', '-rf', installed(image)]),
+};
+let code;
+try {
+	const [name, ...args] = scriptArgs.slice(1);
+	code = (commands[name] ?? (() => fail(USAGE, name ? 2 : 0)))(args);
+} catch (error) {
+	if (!(error instanceof Fail)) throw error;
+	std.err.puts(error.message === USAGE ? USAGE : `oci: ${error.message}\n`);
+	code = error.code;
+}
+std.exit(code < 0 ? 128 - code : code);
