@@ -5,7 +5,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { Readable } from "node:stream";
+import { Readable, pipeline } from "node:stream";
 import { attachWisp } from "./wisp-server.mjs";
 
 const root = path.resolve(process.argv[2] ?? "dist");
@@ -37,7 +37,8 @@ async function proxy(req, res, target) {
     const out = {};
     r.headers.forEach((v, k) => { if (!dropHeaders.has(k) && k !== "set-cookie") out[k] = v; });
     res.writeHead(r.status, r.statusText, out);
-    if (r.body) Readable.fromWeb(r.body).pipe(res);
+    // A site that drops the connection midway fails this response (the guest's curl then says so), not the server.
+    if (r.body) pipeline(Readable.fromWeb(r.body), res, () => {});
     else res.end();
   } catch (e) {
     res.writeHead(502).end(`proxy: ${e.cause?.message ?? e.message}`);

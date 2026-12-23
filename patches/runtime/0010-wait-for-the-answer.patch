@@ -1,0 +1,42 @@
+diff --git a/runtime/linux-worker.js b/runtime/linux-worker.js
+index f4332c8..2b13ce9 100644
+--- a/runtime/linux-worker.js
++++ b/runtime/linux-worker.js
+@@ -104,9 +104,13 @@
+     Atomics.notify(locks._memory, locks[lock], count || 1);
+   };
+ 
++  /// Waits here check the value again when woken. Whoever answers stores a value, then notifies, and the waiter may see
++  /// the value before that: it goes on, and the late notification then wakes its next wait, which has no answer yet.
++  /// (A guest read saw this as the end of the file, and two tasks could have run on one CPU at once.)
+   const lock_wait = (lock) => {
+-    Atomics.wait(locks._memory, locks[lock], 0);
+-    Atomics.store(locks._memory, locks[lock], 0);
++    while (Atomics.exchange(locks._memory, locks[lock], 0) === 0) {
++      Atomics.wait(locks._memory, locks[lock], 0);
++    }
+   };
+ 
+   const serialize_me = () => {
+@@ -326,7 +330,9 @@
+       }
+       Atomics.store(winix_read_messenger, 0, -2);
+       port.postMessage({ method: "winix_get", id: id, buffer: buffer, count: count, messenger: winix_read_messenger });
+-      Atomics.wait(winix_read_messenger, 0, -2);
++      while (Atomics.load(winix_read_messenger, 0) === -2) {
++        Atomics.wait(winix_read_messenger, 0, -2);
++      }
+       return Atomics.load(winix_read_messenger, 0);
+     },
+ 
+@@ -347,7 +353,9 @@
+       });
+ 
+       // Wait for a response from the main thread about how many bytes were actually written, could be 0.
+-      Atomics.wait(console_read_messenger, 0, -1);
++      while (Atomics.load(console_read_messenger, 0) === -1) {
++        Atomics.wait(console_read_messenger, 0, -1);
++      }
+       let console_read_count = Atomics.load(console_read_messenger, 0);
+       return console_read_count;
+     },
